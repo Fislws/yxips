@@ -43,21 +43,18 @@ prefer_port = True  # True=带端口的 IP 排在前面
 urls = [
     'https://api.uouin.com/cloudflare.html',
     'https://ip.164746.xyz',
-    'https://cf.090227.xyz',
     # IPDB 高性能 IP 服务:优选官方 IP(每半小时更新)
     'https://ipdb.api.030101.xyz/?type=bestcf',
 ]
 
 # GitHub 他人分享的优选 ip.txt 源(已搜索并实测验证)
 github_ip_sources = [
-    'https://raw.githubusercontent.com/jinshengchan/cf-ips/main/cf-ips.txt',
-    'https://raw.githubusercontent.com/gslege/CloudflareIP/main/ip/Cloudflare-IP.txt',
+    'https://raw.githubusercontent.com/JiangXi9527/CNJX/refs/heads/main/test-ip.txt',
     'https://raw.githubusercontent.com/gg1403506865-cyber/cf-ip-auto/main/ip.txt',
-    'https://raw.githubusercontent.com/lu-lingyun/CloudflareST/main/ip.txt',
     'https://raw.githubusercontent.com/wanghuayu666/cf-ips-txt/main/ipTop10.txt',
     'https://raw.githubusercontent.com/wt20230521/wtw20230521/main/best-ips-cf.txt',
 ]
-github_ip_max_per_source = 100  # 每源最多抽取候选数(均匀抽样,避免大文件拖慢测速)
+github_ip_max_per_source = 40  # 每源最多抽取候选数(均匀抽样,避免大文件拖慢测速)
 
 # ============================================
 # 地区标注源:按源内地区标签分组,标签优先于注册地归属
@@ -66,11 +63,10 @@ github_ip_max_per_source = 100  # 每源最多抽取候选数(均匀抽样,避�
 # - svip-s: SS移动下午更新,带 SG/HK/JP 标签与实测速度
 # ============================================
 region_tagged_sources = [
-    ('https://ipdb.api.030101.xyz/?type=bestproxy&country=true', None, 60),
-    ('https://raw.githubusercontent.com/svip-s/cloudflare_ip/refs/heads/main/best_ips.txt', None, 30),
-    ('https://raw.githubusercontent.com/gslege/CloudflareIP/main/SG.txt', 'SG', 30),
-    ('https://raw.githubusercontent.com/zhuqq96789/CloudflareIP_NEW/main/SG.txt', 'SG', 30),
-    ('https://raw.githubusercontent.com/gslege/CloudflareIP/main/More.txt', None, 30),
+    ('https://ipdb.api.030101.xyz/?type=bestproxy&country=true', None, 20),
+    ('https://raw.githubusercontent.com/svip-s/cloudflare_ip/refs/heads/main/best_ips.txt', None, 20),
+    ('https://raw.githubusercontent.com/gslege/CloudflareIP/main/SG.txt', 'SG', 20),
+    ('https://raw.githubusercontent.com/gslege/CloudflareIP/main/US.txt', 'US', 20),
 ]
 region_tag_keys = {
     'SG': ['sg', 'singapore', '新加坡'],
