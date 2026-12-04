@@ -1,3 +1,10 @@
+# -*- coding: utf-8 -*-
+"""
+Cloudflare 优选 IP 采集脚本
+流程:多源采集 -> 合法性校验 + CF 官方 IP 段过滤 -> 多轮 TCP 测速
+     -> 批量归属地查询 -> 按国家分组排序 -> 写入 ip.txt
+官方懒人 IP(支持 13 个标准端口)固定输出在文件最前,永不淘汰。
+"""
 import requests
 import re
 import os
@@ -5,6 +12,7 @@ import time
 import sys
 import io
 import socket
+import ipaddress
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from requests.adapters import HTTPAdapter
@@ -18,40 +26,71 @@ if sys.platform.startswith('win'):
         sys.stdout.reconfigure(encoding='utf-8')
         sys.stderr.reconfigure(encoding='utf-8')
     except AttributeError:
-        # 兼容旧版本 Python
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
         sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
 
 # ============================================
-# 基础配置
+# 端口配置(CF 官方 13 个标准端口)
 # ============================================
-prefer_port = True  # ✅ 是否优先显示带端口的 IP（True=带端口排前）
+PORTS_443 = ['443', '2053', '2083', '2087', '2096', '8443']   # 443 系(HTTPS)
+PORTS_80 = ['80', '8080', '8880', '2052', '2082', '2086', '2095']  # 80 系(HTTP)
+allowed_ports = set(PORTS_443 + PORTS_80)
+
+# ============================================
+# 官方懒人 IP("冲在最前面不死 IP",支持 13 个标准端口)
+# 固定写入 ip.txt 最前面的 CF官方 分组,测速失败也保留
+# ============================================
+lazy_official_ips = [
+    '104.16.0.0', '104.17.0.0', '104.18.0.0', '104.19.0.0',
+    '104.20.0.0', '104.21.0.0', '104.22.0.0', '104.24.0.0',
+    '104.25.0.0', '104.26.0.0', '104.27.0.0',
+    '172.66.0.0', '172.67.0.0', '162.159.0.0',
+]
+lazy_ports = PORTS_443 + PORTS_80   # 如嫌条目多,可改成只留 PORTS_443
+official_group_name = 'CF官方'
+
+# ============================================
+# Cloudflare 官方 IP 段(过滤非 CF IP;在线获取失败时使用内置兜底)
+# ============================================
+only_cloudflare = True
+CF_CIDRS_URL = 'https://www.cloudflare.com/ips-v4'
+CF_CIDRS_FALLBACK = [
+    '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+    '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+    '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+    '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+]
+
+# 参考 gslege/CloudflareIP:从官方 /24 段生成少量样本 IP 补充候选(无端口,默认 443)
+official_sample_ranges = [
+    '104.16.0.0/24', '104.17.0.0/24', '104.18.0.0/24', '104.19.0.0/24',
+    '104.20.0.0/24', '104.21.0.0/24', '104.24.0.0/24', '104.25.0.0/24',
+    '104.26.0.0/24', '104.27.0.0/24', '162.159.0.0/24', '172.64.0.0/24',
+    '172.65.0.0/24', '172.66.0.0/24', '172.67.0.0/24', '188.114.96.0/24',
+    '108.162.192.0/24', '173.245.48.0/24', '141.101.64.0/24', '190.93.240.0/24',
+    '198.41.128.0/24', '103.21.244.0/24', '103.22.200.0/24', '103.31.4.0/24',
+]
+official_sample_count = 3   # 每个 /24 段生成的样本数(.1 ~ .N)
+
+# ============================================
+# 第三方数据源
+# ============================================
+prefer_port = True  # True=带端口的 IP 排在前面
 urls = [
     'https://api.uouin.com/cloudflare.html',
     'https://ip.164746.xyz',
-    'https://cf.090227.xyz'
+    'https://cf.090227.xyz',
 ]
+
+# 地区标注源(zip/GitHub):实测两个源的 IP 全部为非 Cloudflare 代理节点
+# (CF 官方段内命中 0 个),不能作为 CF 优选 IP,默认关闭。
+# 如需接受非 CF 节点:enable_region_sources=True 且 only_cloudflare=False
+enable_region_sources = False
 
 zip_data_url = "https://zip.cm.edu.kg/all.txt"
 zip_target_regions = ["SG", "HK", "US", "AU"]
 zip_count_per_region = 20
 
-# ✅ 改进的 IP+端口匹配正则
-ip_pattern = r'\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?'
-
-# ✅ 允许的端口白名单（仅允许这些端口；无端口的 IP 默认使用 443，视为允许）
-allowed_ports = {'443', '8443', '2053', '2083', '2087', '2096'}
-
-def is_allowed_port(ip_str):
-    """判断 IP 的端口是否在允许列表中（无端口时默认 443，视为允许）"""
-    if ":" in ip_str:
-        port = ip_str.rsplit(":", 1)[1]
-        return port in allowed_ports
-    return True
-
-# ============================================
-# GitHub 多源配置
-# ============================================
 github_sources = [
     "https://raw.githubusercontent.com/JiangXi9527/CNJX/refs/heads/main/test-ip.txt"
 ]
@@ -59,31 +98,52 @@ github_targets = {
     "SG": 20,
     "JP": 10,
     "HK": 10,
-    "Los Angeles": 20
+    "Los Angeles": 20,
 }
+# GitHub 源地区名 -> 国家代码(仅作归属地查询失败时的兜底)
+github_region_cc = {"SG": "SG", "JP": "JP", "HK": "HK", "Los Angeles": "US"}
 
 # ============================================
-# 测速配置 (响应速度优先)
+# 测速配置
 # ============================================
-max_workers = 100        # ✅ 并发测速的线程数
-speed_timeout = 1.5      # ✅ 测速超时时间（秒）
-max_latency_limit = 500 # ✅ 允许的最大延迟（毫秒），超过此值的 IP 将被过滤掉
+max_workers = 100        # 并发测速线程数
+speed_timeout = 2.0      # 单次 TCP 探测超时(秒)
+test_rounds = 2          # 探测轮数,取成功轮次的平均延迟
+max_latency_limit = 500  # 平均延迟上限(ms),超过则过滤(官方懒人 IP 不受限)
+max_per_region = 30      # 每个国家分组最多保留的条目数
 
 # ============================================
-# 全局 requests Session（带重试）
+# 归属地批量查询配置(ip-api 免费批量接口:100 条/次,15 次/分钟)
+# ============================================
+GEO_BATCH_SIZE = 100
+GEO_BATCH_INTERVAL = 4.5  # 批次间隔(秒)
+
+# 旧版 ip.txt 中文地区名 -> 国家代码(用于缓存兼容)
+ZH_REGION_CC = [
+    ('美国', 'US'), ('新加坡', 'SG'), ('日本', 'JP'),
+    ('中国香港', 'HK'), ('香港', 'HK'), ('中国台湾', 'TW'), ('台湾', 'TW'),
+    ('澳大利亚', 'AU'), ('加拿大', 'CA'), ('英国', 'GB'), ('德国', 'DE'),
+    ('法国', 'FR'), ('韩国', 'KR'), ('荷兰', 'NL'), ('中国', 'CN'),
+]
+
+ip_pattern = r'\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?'
+
+# ============================================
+# 全局 requests Session(带重试)
 # ============================================
 session = requests.Session()
 retries = Retry(
-    total=3,  # 重试次数
-    backoff_factor=2,  # 每次重试延迟递增
+    total=3,
+    backoff_factor=2,
     status_forcelist=[429, 500, 502, 503, 504],
 )
 adapter = HTTPAdapter(max_retries=retries)
 session.mount("https://", adapter)
 session.mount("http://", adapter)
 
+
 def safe_get(url, timeout=(5, 30)):
-    """带容错与重试的请求函数"""
+    """带容错与重试的 GET 请求"""
     try:
         resp = session.get(url, timeout=timeout)
         resp.raise_for_status()
@@ -94,248 +154,321 @@ def safe_get(url, timeout=(5, 30)):
         print(f"❌ 请求失败: {url} | 原因: {e}")
     return None
 
+
 # ============================================
-# 并发 TCP 延迟测试逻辑
+# IP 合法性校验与 CF 段过滤
 # ============================================
-def test_single_ip(ip, timeout=1.5):
-    """测试单个 IP 的 TCP 连接延迟（毫秒）"""
-    if ":" in ip:
-        ip_only, port_str = ip.split(":")
-        try:
-            port = int(port_str)
-        except ValueError:
-            port = 443
+def normalize_candidate(raw):
+    """校验 'IP' 或 'IP:端口': octet 0-255、端口在 13 个官方端口内;非法返回 None"""
+    raw = raw.strip().rstrip(':')
+    if ':' in raw:
+        ip_part, port = raw.rsplit(':', 1)
+        if port not in allowed_ports:
+            return None
     else:
-        ip_only = ip
-        port = 443
-
-    start_time = time.perf_counter()
+        ip_part, port = raw, None
     try:
-        # 使用 TCP 三次握手测试延迟
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect((ip_only, port))
-        sock.close()
-        latency = (time.perf_counter() - start_time) * 1000  # 转换为毫秒
-        return ip, latency
-    except Exception:
-        return ip, None
+        ipaddress.IPv4Address(ip_part)
+    except ValueError:
+        return None
+    return f"{ip_part}:{port}" if port else ip_part
 
-def test_all_ips_latency(ips, max_workers=100, timeout=1.5):
-    """并发测试所有 IP 的延迟，过滤掉不可达和超时的 IP"""
-    print(f"⚡ 开始对 {len(ips)} 个 IP 进行并发测速...")
-    latencies = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(test_single_ip, ip, timeout): ip for ip in ips}
-        for future in as_completed(futures):
-            ip, latency = future.result()
-            if latency is not None and latency <= max_latency_limit:
-                latencies[ip] = latency
-    print(f"✅ 测速完成，有效在线 IP 数量: {len(latencies)} 个 (延迟上限: {max_latency_limit}ms)")
-    return latencies
+
+def load_cf_networks():
+    """加载 Cloudflare 官方 IPv4 段(在线优先,失败用内置兜底)"""
+    cidrs = CF_CIDRS_FALLBACK
+    resp = safe_get(CF_CIDRS_URL, timeout=(5, 15))
+    if resp:
+        online = [l.strip() for l in resp.text.splitlines() if l.strip()]
+        try:
+            nets = [ipaddress.ip_network(c) for c in online]
+            if nets:
+                print(f"✅ 已获取 Cloudflare 官方 IP 段 {len(nets)} 个(在线)")
+                return nets
+        except ValueError:
+            pass
+    print(f"⚠️ 使用内置 Cloudflare IP 段兜底({len(cidrs)} 个)")
+    return [ipaddress.ip_network(c) for c in cidrs]
+
+
+def in_cloudflare(ip_part, networks):
+    addr = ipaddress.IPv4Address(ip_part)
+    return any(addr in net for net in networks)
+
+
+def extract_candidates(text, networks):
+    """从文本提取合法且在 CF 段内的 IP(含端口)"""
+    result = set()
+    for raw in re.findall(ip_pattern, text):
+        cand = normalize_candidate(raw)
+        if not cand:
+            continue
+        if only_cloudflare and not in_cloudflare(cand.split(':')[0], networks):
+            continue
+        result.add(cand)
+    return result
+
 
 # ============================================
-# 从 zip.cm.edu.kg 获取地区数据
+# 多源采集
 # ============================================
-def fetch_zip_region_ips(url, regions, n_each=50):
-    print(f"正在从 {url} 获取指定地区数据...")
-    resp = safe_get(url, timeout=(5, 40))
+def collect_web_sources(networks):
+    candidates = set()
+    for url in urls:
+        resp = safe_get(url)
+        if not resp:
+            continue
+        found = extract_candidates(resp.text, networks)
+        candidates.update(found)
+        print(f"✅ 从 {url} 提取有效 CF IP {len(found)} 个")
+    return candidates
+
+
+def collect_region_source(url, region_keys, targets, networks, timeout=(5, 40)):
+    """从带地区标注的文本源按地区限量提取;返回 (候选集合, IP->国家代码兜底映射)"""
+    hints = {}
+    results = {r: [] for r in targets}
+    resp = safe_get(url, timeout=timeout)
     if not resp:
-        print(f"⚠️ 无法访问 {url}，跳过该数据源。")
-        return {r: [] for r in regions}
-
-    lines = resp.text.splitlines()
-
-    region_keys = {
-        "SG": ["SG", "Singapore", "新加坡"],
-        "JP": ["JP", "Japan", "日本"],
-        "HK": ["HK", "Hong Kong", "香港"],
-        "US": ["US", "United States", "美国"],
-        "AU": ["AU", "Australia", "澳大利亚"],
-    }
-
-    results = {r: [] for r in regions}
-
-    def belongs_region(line, keys):
-        return any(k.lower() in line.lower() for k in keys)
-
-    for line in lines:
+        print(f"⚠️ 无法访问 {url},跳过该数据源。")
+        return set(), hints
+    for line in resp.text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         for region, keys in region_keys.items():
-            if region in regions and belongs_region(stripped, keys):
-                m = re.search(ip_pattern, stripped)
-                if m and len(results[region]) < n_each and is_allowed_port(m.group(0)):
-                    results[region].append(m.group(0))
-                break
-        if all(len(results[r]) >= n_each for r in regions):
-            break
-
-    print("✅ 获取完毕：")
-    for r in regions:
-        print(f"  {r}: {len(results[r])} 条")
-    return results
-
-# ============================================
-# 从多个 GitHub 源提取各地区 IP
-# ============================================
-def fetch_github_region_ips(sources, targets):
-    print(f"正在从 GitHub 源获取多地区 IP（含端口）...")
-    results = {r: [] for r in targets.keys()}
-    region_keys = {
-        "SG": ["SG", "Singapore", "新加坡"],
-        "JP": ["JP", "Japan", "日本"],
-        "HK": ["HK", "Hong Kong", "香港"],
-        "Los Angeles": ["Los Angeles", "洛杉矶"],
-    }
-
-    for src in sources:
-        print(f"🔹 检索源: {src}")
-        resp = safe_get(src)
-        if not resp:
-            continue
-
-        lines = resp.text.splitlines()
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
+            if region not in targets:
                 continue
-            for region, keys in region_keys.items():
-                if region not in targets:
-                    continue
-                if any(k.lower() in stripped.lower() for k in keys):
-                    m = re.search(ip_pattern, stripped)
-                    if m and len(results[region]) < targets[region] and is_allowed_port(m.group(0)):
-                        results[region].append(m.group(0))
+            if any(k.lower() in stripped.lower() for k in keys):
+                if len(results[region]) >= targets[region]:
+                    break
+                for raw in re.findall(ip_pattern, stripped):
+                    cand = normalize_candidate(raw)
+                    if cand and (not only_cloudflare or in_cloudflare(cand.split(':')[0], networks)):
+                        results[region].append(cand)
+                        hints[cand.split(':')[0]] = region
                         break
-        time.sleep(0.3)
-
+                break
+        if all(len(results[r]) >= targets[r] for r in targets):
+            break
+    candidates = set()
     for r, ips in results.items():
-        print(f"✅ {r}: 共获取 {len(ips)} 个 IP（含端口）")
-    return results
+        print(f"  {r}: {len(ips)} 条")
+        candidates.update(ips)
+    return candidates, hints
+
+
+def build_official_samples():
+    """参考 All.py:从官方 /24 段生成样本 IP(无端口,默认 443)"""
+    samples = set()
+    for cidr in official_sample_ranges:
+        net = ipaddress.ip_network(cidr)
+        base = int(net.network_address)
+        for i in range(1, official_sample_count + 1):
+            samples.add(str(ipaddress.IPv4Address(base + i)))
+    return samples
+
+
+def build_lazy_official():
+    """官方懒人 IP × 13 个标准端口"""
+    return {f"{ip}:{port}" for ip in lazy_official_ips for port in lazy_ports}
+
 
 # ============================================
-# 缓存系统 (载入历史已解析 IP 信息)
+# 多轮 TCP 延迟测试
 # ============================================
-cache = {}
-if os.path.exists("ip.txt"):
+def test_single(addr, timeout, rounds):
+    """对 addr 做 rounds 轮 TCP 探测,返回成功轮次的平均延迟(ms);全失败返回 None"""
+    if ':' in addr:
+        ip_part, port = addr.rsplit(':', 1)
+        port = int(port)
+    else:
+        ip_part, port = addr, 443
+    latencies = []
+    for _ in range(rounds):
+        start = time.perf_counter()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect((ip_part, port))
+            latencies.append((time.perf_counter() - start) * 1000)
+        except Exception:
+            continue
+    if not latencies:
+        return addr, None
+    return addr, sum(latencies) / len(latencies)
+
+
+def test_all(addrs):
+    print(f"⚡ 开始对 {len(addrs)} 个候选进行 {test_rounds} 轮并发测速...")
+    latencies = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(test_single, a, speed_timeout, test_rounds) for a in addrs]
+        for future in as_completed(futures):
+            addr, lat = future.result()
+            if lat is not None:
+                latencies[addr] = lat
+    print(f"✅ 测速完成,可连通 {len(latencies)} 个")
+    return latencies
+
+
+# ============================================
+# 归属地:缓存 + 批量查询
+# ============================================
+def load_cache():
+    """读取历史 ip.txt,建立 裸IP->国家代码 缓存(兼容旧版中文地区名)"""
+    cache = {}
+    if not os.path.exists("ip.txt"):
+        return cache
     with open("ip.txt", "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if "#" in line:
-                parts = line.split("#")
-                if len(parts) == 3:
-                    ip, location, isp = parts
-                    if "-" in location:
-                        location = location.split("-")[0]
-                    cache[ip] = f"{location}#{isp}"
-                elif len(parts) == 2:
-                    ip, location = parts
-                    if "-" in location:
-                        location = location.split("-")[0]
-                    cache[ip] = f"{location}#未知ISP"
+            if '#' not in line:
+                continue
+            addr, label = line.split('#', 1)
+            region = label.rsplit('-', 1)[0].strip()
+            if not region or region.startswith(official_group_name):
+                continue
+            ip_part = addr.split(':')[0]
+            if re.fullmatch(r'[A-Za-z]{2}', region):
+                cache[ip_part] = region.upper()
+            else:
+                for prefix, cc in ZH_REGION_CC:
+                    if region.startswith(prefix):
+                        cache[ip_part] = cc
+                        break
+    return cache
+
+
+def batch_geo_query(ip_list):
+    """ip-api 批量查询(100 条/次),返回 裸IP->国家代码"""
+    result = {}
+    todo = sorted(set(ip_list))
+    if not todo:
+        return result
+    print(f"🔍 批量查询 {len(todo)} 个 IP 归属地({(len(todo) + GEO_BATCH_SIZE - 1) // GEO_BATCH_SIZE} 批)...")
+    for i in range(0, len(todo), GEO_BATCH_SIZE):
+        chunk = todo[i:i + GEO_BATCH_SIZE]
+        try:
+            resp = session.post(
+                "http://ip-api.com/batch",
+                params={"fields": "status,countryCode,query", "lang": "zh-CN"},
+                json=chunk,
+                timeout=(5, 30),
+            )
+            resp.raise_for_status()
+            for item in resp.json():
+                if item.get("status") == "success" and item.get("countryCode"):
+                    result[item["query"]] = item["countryCode"]
+        except Exception as e:
+            print(f"❌ 批量归属地查询失败: {e}")
+        if i + GEO_BATCH_SIZE < len(todo):
+            time.sleep(GEO_BATCH_INTERVAL)
+    print(f"✅ 归属地查询成功 {len(result)}/{len(todo)} 个")
+    return result
+
 
 # ============================================
-# 普通网页源抓取
+# 主流程
 # ============================================
-ip_set = set()
-for url in urls:
-    resp = safe_get(url)
-    if not resp:
-        continue
-    html_text = resp.text
-    ip_matches = re.findall(ip_pattern, html_text)
-    ip_set.update(ip_matches)
-    print(f"✅ 从 {url} 抓取到 {len(ip_matches)} 个 IP（含端口）")
+def main():
+    networks = load_cf_networks()
 
-# ============================================
-# 添加 zip.cm.edu.kg 数据
-# ============================================
-zip_region_ips = fetch_zip_region_ips(zip_data_url, zip_target_regions, zip_count_per_region)
-for region, ips in zip_region_ips.items():
-    for ip in ips:
-        ip_set.add(ip)
-        # 为 zip 源建立基础缓存（避免查 API）
-        cache[ip] = f"{region}#zip.cm.edu.kg"
+    # 1. 多源采集
+    candidates = collect_web_sources(networks)
 
-# ============================================
-# 添加 GitHub 多源数据
-# ============================================
-github_region_ips = fetch_github_region_ips(github_sources, github_targets)
-for region, ips in github_region_ips.items():
-    for ip in ips:
-        ip_set.add(ip)
-        # 为 github 源建立基础缓存（避免查 API）
-        cache[ip] = f"{region}#github"
+    hints = {}
+    if enable_region_sources:
+        print(f"正在从 {zip_data_url} 获取指定地区数据...")
+        zip_keys = {
+            "SG": ["SG", "Singapore", "新加坡"],
+            "JP": ["JP", "Japan", "日本"],
+            "HK": ["HK", "Hong Kong", "香港"],
+            "US": ["US", "United States", "美国"],
+            "AU": ["AU", "Australia", "澳大利亚"],
+        }
+        zip_cands, zip_hints = collect_region_source(
+            zip_data_url, zip_keys,
+            {r: zip_count_per_region for r in zip_target_regions}, networks)
+        candidates.update(zip_cands)
+        hints.update(zip_hints)
 
-# ============================================
-# 步骤 1：对所有采集到的 IP 进行并发测速
-# ============================================
-latencies = test_all_ips_latency(ip_set, max_workers=max_workers, timeout=speed_timeout)
+        print("正在从 GitHub 源获取多地区 IP...")
+        gh_keys = {
+            "SG": ["SG", "Singapore", "新加坡"],
+            "JP": ["JP", "Japan", "日本"],
+            "HK": ["HK", "Hong Kong", "香港"],
+            "Los Angeles": ["Los Angeles", "洛杉矶"],
+        }
+        gh_cands, gh_hints_raw = set(), {}
+        for src in github_sources:
+            more, more_hints = collect_region_source(src, gh_keys, github_targets, networks)
+            gh_cands.update(more)
+            gh_hints_raw.update(more_hints)
+        candidates.update(gh_cands)
+        hints.update({ip: github_region_cc.get(r, r) for ip, r in gh_hints_raw.items()})
 
-# 过滤掉无法连接或超时的 IP，仅保留有效在线 IP
-reachable_ips = [ip for ip in ip_set if ip in latencies]
+    samples = build_official_samples()
+    candidates.update(samples)
+    print(f"✅ 官方段样本补充 {len(samples)} 个,候选合计 {len(candidates)} 个")
 
-# ============================================
-# 查询 IP 信息（仅对在线 IP 进行查询，并带频率限制）
-# ============================================
-def get_ip_info(ip):
-    try:
-        ip_no_port = ip.split(":")[0]
-        r = safe_get(f"http://ip-api.com/json/{ip_no_port}?lang=zh-CN", timeout=(3, 8))
-        if not r:
-            return "查询失败#未知ISP"
-        data = r.json()
-        if data.get("status") == "success":
-            location = f"{data.get('country', '')} {data.get('regionName', '')}".strip()
-            isp = data.get("isp", "未知ISP")
-            return f"{location}#{isp}"
-        else:
-            return "未知地区#未知ISP"
-    except:
-        return "查询失败#未知ISP"
+    lazy_addrs = build_lazy_official()
 
-results = {}
-total_queries = 0
-for ip in sorted(reachable_ips):
-    if ip in cache:
-        info = cache[ip]
-    else:
-        print(f"🔍 查询未缓存在线 IP 归属地: {ip}")
-        info = get_ip_info(ip)
-        total_queries += 1
-        # ip-api.com 限制每分钟最多 45 次请求，故增加 1.5 秒延时
-        time.sleep(1.5)
-    results[ip] = info
+    # 2. 测速(官方懒人 IP 一并测速,用于组内排序,但不参与淘汰)
+    latencies = test_all(candidates | lazy_addrs)
+    reachable = [a for a in candidates
+                 if a in latencies and latencies[a] <= max_latency_limit]
+    print(f"✅ 延迟 ≤ {max_latency_limit}ms 的优质候选 {len(reachable)} 个")
 
-# ============================================
-# 按地区分组 + 延迟排序输出
-# ============================================
-grouped = defaultdict(list)
-for ip in reachable_ips:
-    info = results.get(ip, "未知地区#未知ISP")
-    region, isp = info.split("#")
-    latency = latencies[ip]
-    grouped[region].append((ip, isp, latency))
+    # 3. 归属地:缓存优先,未命中的批量查询
+    cache = load_cache()
+    bare_ips = {a.split(':')[0] for a in reachable} | {a.split(':')[0] for a in lazy_addrs}
+    geo = batch_geo_query([ip for ip in bare_ips if ip not in cache])
+    cache.update(geo)
 
-with open("ip.txt", "w", encoding="utf-8") as f:
-    for region in sorted(grouped.keys()):
-        # 排序策略：
-        # 1. 如果 prefer_port 为 True，则带端口的 IP 排在前面
-        # 2. 在以上基础上，按延迟由低到高（升序）排列
-        if prefer_port:
-            sorted_ips = sorted(grouped[region], key=lambda x: (":" not in x[0], x[2]))
-        else:
-            sorted_ips = sorted(grouped[region], key=lambda x: x[2])
+    # 4. 按国家分组 + 排序 + 限量
+    grouped = defaultdict(list)
+    for addr in reachable:
+        ip_part = addr.split(':')[0]
+        cc = cache.get(ip_part) or hints.get(ip_part) or 'Unknown'
+        grouped[cc].append((addr, latencies[addr]))
 
-        for idx, (ip, isp, latency) in enumerate(sorted_ips, 1):
-            # 每行输出格式：IP#名称，删除延迟和ISP后缀
-            f.write(f"{ip}#{region}-{idx}\n")
+    def sort_key(item):
+        addr, lat = item
+        port_first = (0 if ':' in addr else 1) if prefer_port else 0
+        return (port_first, lat)
+
+    # 5. 写入文件:CF官方 分组置顶(全部保留),其余按国家分组
+    total_written = 0
+    with open("ip.txt", "w", encoding="utf-8") as f:
+        port_order = {p: i for i, p in enumerate(lazy_ports)}
+
+        def official_key(addr):
+            ip_part, port = addr.rsplit(':', 1)
+            lat = latencies.get(addr)
+            return (0 if lat is not None else 1,
+                    lat if lat is not None else 0,
+                    port_order.get(port, 99), ip_part)
+
+        for idx, addr in enumerate(sorted(lazy_addrs, key=official_key), 1):
+            cc = cache.get(addr.split(':')[0], 'Unknown')
+            f.write(f"{addr}#{official_group_name}-{cc}-{idx}\n")
+            total_written += 1
         f.write("\n")
 
-print(f"\n🎯 逻辑优化完毕！")
-print(f"  - 总共测试了 {len(ip_set)} 个 IP 节点")
-print(f"  - 筛选出在线且延迟低于 {max_latency_limit}ms 的优质 IP 节点 {len(reachable_ips)} 个")
-print(f"  - 期间执行了 {total_queries} 次归属地 API 查询")
-print(f"  - 结果已按【地区 + 响应速度（延迟）】进行排序，并保存至 ip.txt")
+        for cc in sorted(grouped.keys()):
+            entries = sorted(grouped[cc], key=sort_key)[:max_per_region]
+            for idx, (addr, lat) in enumerate(entries, 1):
+                f.write(f"{addr}#{cc}-{idx}\n")
+                total_written += 1
+            f.write("\n")
+
+    lazy_online = sum(1 for a in lazy_addrs if a in latencies)
+    print("\n🎯 采集完毕!")
+    print(f"  - 候选 {len(candidates)} 个 + 官方懒人 {len(lazy_addrs)} 个(在线 {lazy_online})")
+    print(f"  - 优质在线候选 {len(reachable)} 个,国家分组 {len(grouped)} 个")
+    print(f"  - 共写入 {total_written} 条至 ip.txt(官方懒人 IP 置顶,永不淘汰)")
+
+
+if __name__ == '__main__':
+    main()
